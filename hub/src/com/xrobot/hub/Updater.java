@@ -357,18 +357,78 @@ public final class Updater {
         return "manual";
     }
 
-    public static boolean hasRoot() {
-        Process p = null;
+    private static final String[] SU_PATHS = new String[]{
+            "/sbin/su",
+            "/data/local/tmp/root/su",
+            "/system/xbin/su",
+            "/system/bin/su"
+    };
+
+    /** 查找可用的 su 路径（兼容 RootKeeper 的 /sbin/su 与 /data/local/tmp/root/su） */
+    public static String findSu() {
+        for (String path : SU_PATHS) {
+            File f = new File(path);
+            if (f.isFile() && f.canExecute()) return path;
+        }
+        return "su";
+    }
+
+    /** 以 root 执行 shell 命令（合并 stdout/stderr + 超时保护，兼容 API 24） */
+    public static final class RootResult {
+        public final int exitCode;
+        public final String output;
+        RootResult(int exitCode, String output) {
+            this.exitCode = exitCode;
+            this.output = output;
+        }
+    }
+
+    public static RootResult execRoot(String cmd, final long timeoutMs) throws Exception {
+        ProcessBuilder pb = new ProcessBuilder(findSu(), "-c", cmd);
+        pb.redirectErrorStream(true);
+        final Process p = pb.start();
+        final boolean[] timedOut = new boolean[]{false};
+        Thread killer = null;
+        if (timeoutMs > 0) {
+            killer = new Thread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        Thread.sleep(timeoutMs);
+                        timedOut[0] = true;
+                        p.destroy();
+                    } catch (InterruptedException ignored) {
+                    }
+                }
+            }, "xrobot-su-timeout");
+            killer.setDaemon(true);
+            killer.start();
+        }
         try {
-            p = Runtime.getRuntime().exec(new String[]{"su", "-c", "id -u"});
-            BufferedReader r = new BufferedReader(new java.io.InputStreamReader(p.getInputStream()));
-            String line = r.readLine();
-            p.waitFor();
-            return line != null && line.trim().equals("0");
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            InputStream in = p.getInputStream();
+            byte[] buf = new byte[1024];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            int rc = p.waitFor();
+            if (timedOut[0]) throw new IllegalStateException("su 执行超时(" + timeoutMs + "ms)");
+            return new RootResult(rc, out.toString("UTF-8"));
+        } finally {
+            if (killer != null) killer.interrupt();
+            p.destroy();
+        }
+    }
+
+    /**
+     * 检测是否具备 root 权限。
+     * 注意：小方头上的 /sbin/su 底层是 mtk-su32，每次执行会先向 stdout 输出多行 Banner，
+     * 不能只读第一行，需扫描全部输出匹配特定标记。
+     */
+    public static boolean hasRoot() {
+        try {
+            RootResult r = execRoot("echo __XROBOT_ROOT__$(id -u)", 5000);
+            return r.output != null && r.output.contains("__XROBOT_ROOT__0");
         } catch (Throwable t) {
             return false;
-        } finally {
-            if (p != null) p.destroy();
         }
     }
 
@@ -377,19 +437,10 @@ public final class Updater {
         // 把 am start 串在同一 su shell 里：装完无论本进程死活，都会自动拉回主界面。
         String cmd = "pm install -r " + apk.getAbsolutePath()
                 + " && am start -n com.visbot.robotctl/com.xrobot.hub.MainActivity";
-        Process p = Runtime.getRuntime().exec(new String[]{"su", "-c", cmd});
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        ByteArrayOutputStream err = new ByteArrayOutputStream();
-        byte[] buf = new byte[1024];
-        InputStream in = p.getInputStream();
-        int n;
-        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-        in = p.getErrorStream();
-        while (in != null && (n = in.read(buf)) > 0) err.write(buf, 0, n);
-        int rc = p.waitFor();
-        String msg = out.toString("UTF-8") + err.toString("UTF-8");
-        Log.i(TAG, "pm install rc=" + rc + " out=" + msg);
-        if (rc != 0 || msg.toLowerCase().contains("failure")) {
+        RootResult r = execRoot(cmd, 60000);
+        String msg = r.output == null ? "" : r.output;
+        Log.i(TAG, "pm install rc=" + r.exitCode + " out=" + msg);
+        if (r.exitCode != 0 || msg.toLowerCase(Locale.US).contains("failure")) {
             throw new IllegalStateException("pm install 失败: " + msg.trim());
         }
     }

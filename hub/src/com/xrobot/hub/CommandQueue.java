@@ -83,7 +83,9 @@ public final class CommandQueue {
                     boolean ready = Sdk.waitReady(READY_TIMEOUT_MS);
                     c.waitedMs = System.currentTimeMillis() - w0;
                     if (!ready) {
-                        c.error = "底层 SDK 在 " + READY_TIMEOUT_MS + "ms 内未就绪";
+                        String err = Sdk.lastError();
+                        c.error = "底层 SDK 在 " + READY_TIMEOUT_MS + "ms 内未就绪"
+                                + (err != null ? "（" + err + "）" : "");
                         c.done.countDown();
                         Log.w(TAG, c.error);
                         continue;
@@ -154,9 +156,17 @@ public final class CommandQueue {
 
             // ---- 查询类：立即返回，不进队列 ----
             if ("ping".equals(method)) {
+                boolean ready = d.isReady();
+                if (!ready) {
+                    Sdk.tryInitIfNeeded(2000);
+                    ready = d.isReady();
+                }
                 out.putString("driver", d.id());
                 out.putString("name", d.displayName());
-                out.putBoolean("ready", d.isReady());
+                out.putBoolean("ready", ready);
+                if (!ready && Sdk.lastError() != null) {
+                    out.putString("sdk_error", Sdk.lastError());
+                }
                 out.putString("drivers", Hub.join(DriverRegistry.ids()));
                 out.putBoolean("ok", true);
                 return out;

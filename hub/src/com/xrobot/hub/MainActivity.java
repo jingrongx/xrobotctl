@@ -26,6 +26,7 @@ import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import com.visbot.robotctl.Sdk;
 import com.xrobot.hub.Updater.Callback;
 import com.xrobot.hub.Updater.Line;
 import com.xrobot.hub.Updater.Release;
@@ -57,6 +58,10 @@ public final class MainActivity extends Activity {
 
     private Release latest;
     private boolean busyCheck = false, busyUpdate = false;
+    private volatile Boolean lastRootKnown = null;
+    private volatile Boolean lastReadyKnown = null;
+    private volatile String lastSdkErrorShown = null;
+    private volatile boolean rootChecking = false;
 
     @Override
     protected void onCreate(Bundle b) {
@@ -104,6 +109,7 @@ public final class MainActivity extends Activity {
                 updateHolder.setVisibility(View.VISIBLE);
                 tabUpdate.setBackgroundColor(Color.parseColor("#E6F1FB"));
                 tabControl.setBackgroundColor(Color.WHITE);
+                refreshRootStateAsync(false);
             }
         });
         nav.addView(tabControl, hlp(1));
@@ -114,9 +120,8 @@ public final class MainActivity extends Activity {
 
         refreshVersionText();
         applySettings(true);
-        logUpdate("本机 " + updater.localVersionName() + " · "
-                + (Updater.hasRoot() ? "已 Root" : "无 Root"), "#5F5E5A");
-        apiLog("› 准备就绪，点按钮下发命令", "#5F5E5A");
+        refreshRootStateAsync(true);
+        apiLog("› 正在连接底层 SDK…", "#5F5E5A");
 
         startStatusTick();
         registerReceiver(batteryReceiver, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
@@ -218,10 +223,11 @@ public final class MainActivity extends Activity {
 
     private void send(final String method, final float a, final float b, final String color, final String label) {
         lastUserActionMs = System.currentTimeMillis();
-        apiLog("› " + label + " 已发送", "#185FA5");
+        final boolean needSyncWait = Sdk.context() == null && !"stop".equals(method);
+        apiLog(needSyncWait ? ("› " + label + "（SDK 重试中…）") : ("› " + label + " 已发送"), "#185FA5");
         new Thread(new Runnable() {
             @Override public void run() {
-                Bundle res = CommandQueue.get().exec(method, a, b, color, false);
+                Bundle res = CommandQueue.get().exec(method, a, b, color, needSyncWait);
                 final boolean ok = res.getBoolean("ok", false);
                 final String msg = res.getString("msg");
                 h.post(new Runnable() {
@@ -367,8 +373,6 @@ public final class MainActivity extends Activity {
         ckAutoInstall.setChecked(updater.autoInstall());
         ckRootSilent.setChecked(updater.rootSilent());
         etProxy.setText(updater.customProxy());
-        tvRootState.setText("Root 状态: " + (Updater.hasRoot() ? "已 Root（可静默安装）" : "无 Root（需手动点安装）"));
-        tvRootState.setTextColor(Color.parseColor(Updater.hasRoot() ? "#0F6E56" : "#BA7517"));
         if (!attachListeners) return;
 
         CompoundButton.OnCheckedChangeListener l = new CompoundButton.OnCheckedChangeListener() {
@@ -546,6 +550,34 @@ public final class MainActivity extends Activity {
         tvUpdateLog.setText((TextUtils.isEmpty(cur) ? "" : cur + "\n") + "› " + s);
     }
 
+    /** 后台异步检测 Root 状态（避免在主线程重复触发 mtk-su），状态变化时自动刷新界面 */
+    private void refreshRootStateAsync(final boolean forceLog) {
+        if (rootChecking) return;
+        rootChecking = true;
+        new Thread(new Runnable() {
+            @Override public void run() {
+                final boolean hasRoot = Updater.hasRoot();
+                rootChecking = false;
+                h.post(new Runnable() {
+                    @Override public void run() {
+                        if (tvRootState != null) {
+                            tvRootState.setText("Root 状态: " + (hasRoot
+                                    ? "已 Root（可静默安装）" : "无 Root（需手动点安装）"));
+                            tvRootState.setTextColor(Color.parseColor(hasRoot ? "#0F6E56" : "#BA7517"));
+                        }
+                        boolean changed = lastRootKnown == null || lastRootKnown.booleanValue() != hasRoot;
+                        lastRootKnown = hasRoot;
+                        if (forceLog || changed) {
+                            logUpdate("本机 " + updater.localVersionName() + " · "
+                                    + (hasRoot ? "已 Root" : "无 Root"),
+                                    hasRoot ? "#0F6E56" : "#BA7517");
+                        }
+                    }
+                });
+            }
+        }, "xrobot-root-check").start();
+    }
+
     // ——————————————— 状态轮询 ———————————————
 
     private void startStatusTick() {
@@ -556,12 +588,26 @@ public final class MainActivity extends Activity {
                         Bundle q = CommandQueue.get().exec("queue", 0, 0, null, false);
                         final int pending = q.getInt("pending", 0);
                         final boolean busy = q.getBoolean("busy", false);
-                        final boolean ready = CommandQueue.get().exec("ping", 0, 0, null, false)
-                                .getBoolean("ready", false);
+                        Bundle p = CommandQueue.get().exec("ping", 0, 0, null, false);
+                        final boolean ready = p.getBoolean("ready", false);
+                        final String sdkErr = p.getString("sdk_error");
                         h.post(new Runnable() {
                             @Override public void run() {
                                 tvQueue.setText("队列 " + pending + (busy ? " 忙" : ""));
-                                tvService.setText(ready ? "服务 正常" : "服务 启动中");
+                                tvService.setText(ready ? "服务 正常" : "服务 未就绪");
+                                setBadgeStyle(tvService,
+                                        ready ? "#EAF3DE" : "#FCEBEB",
+                                        ready ? "#27500A" : "#A32D2D");
+                                if (ready) {
+                                    if (lastReadyKnown == null || !lastReadyKnown.booleanValue()) {
+                                        apiLog("✓ 底层 SDK 已就绪，可正常控制", "#0F6E56");
+                                    }
+                                    lastSdkErrorShown = null;
+                                } else if (sdkErr != null && !sdkErr.equals(lastSdkErrorShown)) {
+                                    lastSdkErrorShown = sdkErr;
+                                    apiLog("✗ SDK 未就绪: " + sdkErr, "#A32D2D");
+                                }
+                                lastReadyKnown = ready;
                             }
                         });
                     }
@@ -570,6 +616,14 @@ public final class MainActivity extends Activity {
             }
         };
         h.post(tick);
+    }
+
+    private void setBadgeStyle(TextView t, String bg, String fg) {
+        if (t == null) return;
+        t.setTextColor(Color.parseColor(fg));
+        if (t.getBackground() instanceof GradientDrawable) {
+            ((GradientDrawable) t.getBackground()).setColor(Color.parseColor(bg));
+        }
     }
 
     private final BroadcastReceiver batteryReceiver = new BroadcastReceiver() {
@@ -753,7 +807,14 @@ public final class MainActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        refreshRootStateAsync(false);
+    }
+
+    @Override
     protected void onDestroy() {
+        h.removeCallbacksAndMessages(null);
         try { unregisterReceiver(batteryReceiver); } catch (Throwable ignored) {}
         super.onDestroy();
     }

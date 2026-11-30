@@ -42,7 +42,36 @@ public final class HubApp extends Application {
         Log.i("XRobotHub", "中枢就绪: " + DriverRegistry.describe()
                 + " | HTTP :" + LocalHttpServer.PORT);
 
+        ensureRuntimeEnvironment();
         startAutoUpdateCheck();
+    }
+
+    /**
+     * 后台运行环境自保（有 root 时执行一次，无 root 或失败静默忽略）：
+     * - 把自身与 RootKeeper 加入 Doze 电池白名单，降低被系统强杀的概率；
+     * - 兜底放开 /data/local/tmp/visbot1.dex 读权限；
+     * - 若首次启动时 SDK 未就绪，在此之后立刻触发一次重试自愈。
+     */
+    private void ensureRuntimeEnvironment() {
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    String cmd = "dumpsys deviceidle whitelist +com.visbot.robotctl >/dev/null 2>&1; "
+                            + "dumpsys deviceidle whitelist +com.visbot.rootkeeper >/dev/null 2>&1; "
+                            + "[ -f " + Sdk.SRC_DEX + " ] && chmod 644 " + Sdk.SRC_DEX + " 2>/dev/null; "
+                            + "echo __XROBOT_ENV_OK__";
+                    Updater.RootResult r = Updater.execRoot(cmd, 8000);
+                    if (r.output != null && r.output.contains("__XROBOT_ENV_OK__")) {
+                        Log.i("XRobotHub", "运行环境自检完成（已通过 root 兜底白名单与 dex 权限）");
+                    }
+                } catch (Throwable t) {
+                    Log.d("XRobotHub", "跳过 root 环境自检: " + t.getMessage());
+                }
+                if (Sdk.context() == null) {
+                    Sdk.tryInitIfNeeded(0);
+                }
+            }
+        }, "xrobot-env-guard").start();
     }
 
     /** 启动后异步检测更新（受设置开关控制），发现新版本发通知，不打断当前控制流程 */
